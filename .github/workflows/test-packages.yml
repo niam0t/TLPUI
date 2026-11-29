@@ -1,0 +1,458 @@
+name: Test packages (pre-release)
+
+on:
+    workflow_dispatch:
+        inputs:
+            base_version:
+                description: "Base version, e.g. 1.11.0"
+                required: true
+                default: "1.11.0"
+            pre_suffix:
+                description: "Canonical PEP440 pre-release suffix: rc1, b1, a1, dev1"
+                required: true
+                default: "rc1"
+            fedora_releases:
+                description: "Fedora releases (space separated; empty to skip)"
+                required: false
+                default: "44 45"
+            debian_releases:
+                description: "Debian releases (space separated; empty to skip)"
+                required: false
+                default: "12 13"
+            build_arch:
+                description: "Build Arch package"
+                type: boolean
+                default: true
+            build_flatpak:
+                description: "Build Flatpak bundle"
+                type: boolean
+                default: true
+
+permissions:
+    contents: read
+
+concurrency:
+    group: test-packages-${{ github.ref }}
+    cancel-in-progress: false
+
+env:
+    APP_ID: com.github.d4nj1.tlpui
+
+jobs:
+    meta:
+        runs-on: ubuntu-latest
+        outputs:
+            pyver: ${{ steps.v.outputs.pyver }}
+            rpm_version: ${{ steps.v.outputs.rpm_version }}
+            rpm_release: ${{ steps.v.outputs.rpm_release }}
+            deb_version: ${{ steps.v.outputs.deb_version }}
+            arch_pkgver: ${{ steps.v.outputs.arch_pkgver }}
+            tag: ${{ steps.v.outputs.tag }}
+            fedora_matrix: ${{ steps.v.outputs.fedora_matrix }}
+            debian_matrix: ${{ steps.v.outputs.debian_matrix }}
+            arch: ${{ steps.v.outputs.arch }}
+            flatpak: ${{ steps.v.outputs.flatpak }}
+        steps:
+            - name: Derive versions and matrices
+              id: v
+              env:
+                  BASE: ${{ inputs.base_version }}
+                  PRE: ${{ inputs.pre_suffix }}
+                  FEDORA: ${{ inputs.fedora_releases }}
+                  DEBIAN: ${{ inputs.debian_releases }}
+                  ARCH: ${{ inputs.build_arch }}
+                  FLATPAK: ${{ inputs.build_flatpak }}
+              run: |
+                  set -euo pipefail
+                  if ! [[ "$BASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                    echo "::error::base_version must be X.Y.Z"; exit 1
+                  fi
+                  if ! [[ "$PRE" =~ ^(rc|b|a|dev|post)[0-9]+$ ]]; then
+                    echo "::error::pre_suffix must be canonical PEP440 (rc1, b1, a1, dev1)"; exit 1
+                  fi
+                  PYVER="${BASE}${PRE}"
+                  {
+                    echo "pyver=${PYVER}"
+                    echo "rpm_version=${BASE}"
+                    echo "rpm_release=0.${PRE}.1"
+                    echo "deb_version=${BASE}~${PRE}-1"
+                    echo "arch_pkgver=${PYVER}"
+                    echo "tag=v${BASE}-${PRE}"
+                    echo "fedora_matrix=$(jq -cn --arg s "$FEDORA" '$s | split(" ") | map(select(length > 0))')"
+                    echo "debian_matrix=$(jq -cn --arg s "$DEBIAN" '$s | split(" ") | map(select(length > 0))')"
+                    echo "arch=${ARCH}"
+                    echo "flatpak=${FLATPAK}"
+                  } >> "$GITHUB_OUTPUT"
+
+    build:
+        needs: meta
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-python@v5
+              with:
+                  python-version: "3.12"
+            - name: Stamp test version into source
+              env:
+                  PYVER: ${{ needs.meta.outputs.pyver }}
+              run: |
+                  set -euo pipefail
+                  sed -i "s/^version = .*/version = \"${PYVER}\"/" pyproject.toml
+                  sed -i "s/__version__ = .*/__version__ = \"${PYVER}\"/" tlpui/__init__.py
+            - name: Build sdist and wheel
+              run: |
+                  set -euo pipefail
+                  python -m pip install --upgrade pip build
+                  python -m build
+            - name: Stage packaging assets
+              run: |
+                  set -euo pipefail
+                  mkdir -p packaging
+                  cp tlpui.desktop packaging/tlpui.desktop
+                  cp tlpui/icons/themeable/hicolor/scalable/apps/tlpui.svg packaging/tlpui.svg
+                  cp "AppImage/${APP_ID}.appdata.xml" "packaging/${APP_ID}.appdata.xml"
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: tlpui-dist
+                  path: |
+                      dist/
+                      packaging/
+                  if-no-files-found: error
+
+    rpm:
+        needs: [meta, build]
+        if: needs.meta.outputs.fedora_matrix != '[]'
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        strategy:
+            fail-fast: false
+            matrix:
+                fedora: ${{ fromJSON(needs.meta.outputs.fedora_matrix) }}
+        container: fedora:${{ matrix.fedora }}
+        steps:
+            - name: Install build tools
+              run: dnf install -y python3-pip rpm-build
+            - uses: actions/download-artifact@v4
+              with:
+                  name: tlpui-dist
+            - name: Write spec
+              env:
+                  RPM_VERSION: ${{ needs.meta.outputs.rpm_version }}
+                  RPM_RELEASE: ${{ needs.meta.outputs.rpm_release }}
+              run: |
+                  set -euo pipefail
+                  cat > tlpui.spec <<EOF
+                  %global debug_package %{nil}
+                  %global python3_sitelib %(python3 -c "import sysconfig; print(sysconfig.get_path('purelib'))")
+                  Name:           tlp-ui
+                  Version:        ${RPM_VERSION}
+                  Release:        ${RPM_RELEASE}%{?dist}
+                  Summary:        GTK UI for TLP (test build)
+                  License:        GPL-2.0-or-later
+                  URL:            https://github.com/d4nj1/TLPUI
+                  BuildArch:      noarch
+                  AutoReqProv:    no
+                  Requires:       python3 >= 3.10, python3-gobject, gtk3, python3-pyyaml
+                  Requires:       pciutils, usbutils, polkit, tlp, hicolor-icon-theme
+                  Recommends:     tlp-rdw
+                  %description
+                  Test build of TLPUI with TLP 1.11 support. Not for public release.
+                  %prep
+                  %build
+                  %install
+                  python3 -m pip install --root %{buildroot} --prefix /usr --no-deps \
+                    --no-warn-script-location --break-system-packages %{_sourcedir}/dist/tlp_ui-*.whl
+                  install -Dm644 %{_sourcedir}/packaging/tlpui.desktop \
+                    %{buildroot}%{_datadir}/applications/tlpui.desktop
+                  install -Dm644 %{_sourcedir}/packaging/tlpui.svg \
+                    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/tlpui.svg
+                  %files
+                  %{_bindir}/tlpui
+                  %{python3_sitelib}/tlpui/
+                  %{python3_sitelib}/tlp_ui-*.dist-info/
+                  %{_datadir}/applications/tlpui.desktop
+                  %{_datadir}/icons/hicolor/scalable/apps/tlpui.svg
+                  %changelog
+                  EOF
+            - name: rpmbuild
+              env:
+                  FC: ${{ matrix.fedora }}
+              run: |
+                  set -euo pipefail
+                  rpmbuild -bb tlpui.spec \
+                    --define "_topdir ${PWD}/rpmbuild" \
+                    --define "_sourcedir ${PWD}" \
+                    --define "dist .fc${FC}"
+                  mkdir -p out
+                  cp rpmbuild/RPMS/noarch/*.rpm out/
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: rpm-fedora-${{ matrix.fedora }}
+                  path: out/*
+                  if-no-files-found: error
+
+    deb:
+        needs: [meta, build]
+        if: needs.meta.outputs.debian_matrix != '[]'
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        strategy:
+            fail-fast: false
+            matrix:
+                debian: ${{ fromJSON(needs.meta.outputs.debian_matrix) }}
+        container: debian:${{ matrix.debian }}
+        steps:
+            - name: Install build tools
+              run: |
+                  apt-get update
+                  apt-get install -y --no-install-recommends python3 python3-pip dpkg-dev
+            - uses: actions/download-artifact@v4
+              with:
+                  name: tlpui-dist
+            - name: Build .deb
+              env:
+                  DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
+                  REL: ${{ matrix.debian }}
+              run: |
+                  set -euo pipefail
+                  PKG="${PWD}/debroot"
+                  VER="${DEB_VERSION}~deb${REL}"
+                  python3 -m pip install --root "$PKG" --prefix /usr --no-deps \
+                    --no-warn-script-location --break-system-packages dist/tlp_ui-*.whl
+                  mkdir -p "$PKG/usr/lib/python3"
+                  mv "$PKG"/usr/lib/python3.*/site-packages "$PKG/usr/lib/python3/dist-packages"
+                  install -Dm644 packaging/tlpui.desktop "$PKG/usr/share/applications/tlpui.desktop"
+                  install -Dm644 packaging/tlpui.svg "$PKG/usr/share/icons/hicolor/scalable/apps/tlpui.svg"
+                  mkdir -p "$PKG/DEBIAN"
+                  cat > "$PKG/DEBIAN/control" <<EOF
+                  Package: tlpui
+                  Version: ${VER}
+                  Architecture: all
+                  Maintainer: TLPUI contributors <noreply@github.com>
+                  Depends: python3 (>= 3.10), python3-gi, python3-yaml, gir1.2-gtk-3.0,
+                   gir1.2-gdkpixbuf-2.0, pciutils, usbutils, tlp
+                  Recommends: tlp-rdw, pkexec | policykit-1
+                  Section: utils
+                  Priority: optional
+                  Homepage: https://github.com/d4nj1/TLPUI
+                  Description: GTK UI for TLP (test build)
+                   Test build of TLPUI with TLP 1.11 support. Not for public release.
+                  EOF
+                  mkdir -p out
+                  dpkg-deb --build --root-owner-group "$PKG" "out/tlpui_${VER}_all.deb"
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: deb-debian-${{ matrix.debian }}
+                  path: out/*
+                  if-no-files-found: error
+
+    arch:
+        needs: [meta, build]
+        if: needs.meta.outputs.arch == 'true'
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        container: archlinux:base-devel
+        steps:
+            - name: Install build tools
+              run: pacman -Syu --noconfirm --needed python python-installer
+            - uses: actions/download-artifact@v4
+              with:
+                  name: tlpui-dist
+            - name: Write PKGBUILD and makepkg
+              env:
+                  PKGVER: ${{ needs.meta.outputs.arch_pkgver }}
+              run: |
+                  set -euo pipefail
+                  BUILD="${PWD}/archbuild"
+                  mkdir -p "$BUILD"
+                  cp dist/tlp_ui-*.whl packaging/tlpui.desktop packaging/tlpui.svg "$BUILD/"
+                  cat > "$BUILD/PKGBUILD" <<'EOF'
+                  pkgname=tlpui
+                  pkgver=@PKGVER@
+                  pkgrel=1
+                  pkgdesc="GTK UI for TLP (test build)"
+                  arch=(any)
+                  url="https://github.com/d4nj1/TLPUI"
+                  license=(GPL-2.0-or-later)
+                  depends=(python python-gobject gtk3 python-yaml pciutils usbutils polkit tlp)
+                  optdepends=('tlp-rdw: Radio Device Wizard support')
+                  makedepends=(python-installer)
+                  source=("tlp_ui-@PKGVER@-py3-none-any.whl" "tlpui.desktop" "tlpui.svg")
+                  sha256sums=('SKIP' 'SKIP' 'SKIP')
+                  package() {
+                    python -m installer --destdir="$pkgdir" "$srcdir"/tlp_ui-*.whl
+                    install -Dm644 "$srcdir/tlpui.desktop" "$pkgdir/usr/share/applications/tlpui.desktop"
+                    install -Dm644 "$srcdir/tlpui.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/tlpui.svg"
+                  }
+                  EOF
+                  sed -i "s/@PKGVER@/${PKGVER}/g" "$BUILD/PKGBUILD"
+                  useradd -m builder
+                  chown -R builder:builder "$BUILD"
+                  runuser -u builder -- bash -c "cd '$BUILD' && makepkg -f --noconfirm --nodeps"
+                  mkdir -p out
+                  cp "$BUILD"/*.pkg.tar.zst out/
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: arch-linux
+                  path: out/*
+                  if-no-files-found: error
+
+    flatpak:
+        needs: [meta, build]
+        if: needs.meta.outputs.flatpak == 'true'
+        runs-on: ubuntu-latest
+        timeout-minutes: 60
+        container:
+            image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08
+            options: --privileged
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/download-artifact@v4
+              with:
+                  name: tlpui-dist
+            - name: Write Flatpak manifest
+              env:
+                  PYVER: ${{ needs.meta.outputs.pyver }}
+              run: |
+                  set -euo pipefail
+                  cat > "${APP_ID}.test.yml" <<'EOF'
+                  app-id: com.github.d4nj1.tlpui
+                  runtime: org.freedesktop.Platform
+                  runtime-version: '24.08'
+                  sdk: org.freedesktop.Sdk
+                  command: tlpui
+                  finish-args:
+                    - --share=ipc
+                    - --socket=fallback-x11
+                    - --socket=wayland
+                    - --device=dri
+                    - --filesystem=host
+                    - --talk-name=org.freedesktop.Flatpak
+                  modules:
+                    - name: python-deps
+                      buildsystem: simple
+                      build-options:
+                        build-args:
+                          - --share=network
+                      build-commands:
+                        # TEST ONLY: unpinned network fetch. For Flathub submission,
+                        # replace with pinned offline sources (flatpak-pip-generator).
+                        - pip3 install --prefix=${FLATPAK_DEST} --no-cache-dir PyGObject PyYAML
+                    - name: tlpui
+                      buildsystem: simple
+                      sources:
+                        - type: file
+                          path: dist/tlp_ui-@PYVER@-py3-none-any.whl
+                        - type: file
+                          path: packaging/tlpui.desktop
+                        - type: file
+                          path: packaging/tlpui.svg
+                        - type: file
+                          path: packaging/com.github.d4nj1.tlpui.appdata.xml
+                      build-commands:
+                        - pip3 install --prefix=${FLATPAK_DEST} --no-deps --no-cache-dir tlp_ui-*.whl
+                        - install -Dm644 tlpui.desktop ${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop
+                        - desktop-file-edit --set-key=Icon --set-value=${FLATPAK_ID} ${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop
+                        - install -Dm644 tlpui.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
+                        - install -Dm644 com.github.d4nj1.tlpui.appdata.xml ${FLATPAK_DEST}/share/metainfo/${FLATPAK_ID}.appdata.xml
+                  EOF
+                  sed -i "s/@PYVER@/${PYVER}/g" "${APP_ID}.test.yml"
+            - name: Build Flatpak bundle
+              uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+              with:
+                  manifest-path: com.github.d4nj1.tlpui.test.yml
+                  bundle: tlpui-${{ needs.meta.outputs.pyver }}.flatpak
+                  branch: test
+                  cache-key: flatpak-builder-${{ github.sha }}
+                  upload-artifact: false
+            - name: Collect bundle
+              run: |
+                  set -euo pipefail
+                  mkdir -p out
+                  cp *.flatpak out/
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: flatpak-bundle
+                  path: out/*
+                  if-no-files-found: error
+
+    release:
+        needs: [meta, build, rpm, deb, arch, flatpak]
+        if: ${{ !cancelled() && needs.build.result == 'success' }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/download-artifact@v4
+              with:
+                  path: artifacts
+                  merge-multiple: true
+            - name: Checksums
+              run: |
+                  set -euo pipefail
+                  cd artifacts
+                  find . -type f \( -name '*.rpm' -o -name '*.deb' -o -name '*.pkg.tar.zst' \
+                    -o -name '*.flatpak' -o -name '*.whl' -o -name '*.tar.gz' \) \
+                    -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+                  cat SHA256SUMS.txt
+            - name: Compose release notes
+              env:
+                  TAG: ${{ needs.meta.outputs.tag }}
+                  PYVER: ${{ needs.meta.outputs.pyver }}
+                  R_RPM: ${{ needs.rpm.result }}
+                  R_DEB: ${{ needs.deb.result }}
+                  R_ARCH: ${{ needs.arch.result }}
+                  R_FLATPAK: ${{ needs.flatpak.result }}
+              run: |
+                  set -euo pipefail
+                  cat > body.md <<EOF
+                  ## TLPUI ${PYVER} — test packages
+
+                  **Pre-release for testing only. Not for public distribution.**
+                  Packages are unsigned and built from commit ${GITHUB_SHA}.
+
+                  | Target | Status |
+                  |---|---|
+                  | Fedora RPM | ${R_RPM} |
+                  | Debian .deb | ${R_DEB} |
+                  | Arch | ${R_ARCH} |
+                  | Flatpak | ${R_FLATPAK} |
+
+                  ### Install (back up /etc/tlp.conf first)
+
+                  Fedora:
+                      sudo dnf install ./tlp-ui-*.fc*.noarch.rpm
+
+                  Debian:
+                      sudo apt install ./tlpui_*_all.deb
+
+                  Arch:
+                      sudo pacman -U ./tlpui-*.pkg.tar.zst
+
+                  Flatpak:
+                      flatpak install --user ./tlpui-*.flatpak
+
+                  Verify checksums with SHA256SUMS.txt.
+                  After installing, run tlpui and check the TLP 1.11 parameters
+                  (PLATFORM_PROFILE_ON_PRF/BAL/SAV, radio profile groups, disk _SAV rows).
+                  EOF
+            - name: Publish GitHub pre-release
+              uses: softprops/action-gh-release@v2
+              with:
+                  tag_name: ${{ needs.meta.outputs.tag }}
+                  name: TLPUI ${{ needs.meta.outputs.pyver }} (test packages)
+                  prerelease: true
+                  draft: false
+                  make_latest: false
+                  body_path: body.md
+                  fail_on_unmatched_files: false
+                  files: |
+                      artifacts/*.rpm
+                      artifacts/*.deb
+                      artifacts/*.pkg.tar.zst
+                      artifacts/*.flatpak
+                      artifacts/dist/tlp_ui-*.whl
+                      artifacts/dist/tlp_ui-*.tar.gz
+                      artifacts/SHA256SUMS.txt
