@@ -1,41 +1,31 @@
 app: com.github.d4nj1.tlpui
 ingredients:
-  dist: mantic
+  dist: resolute
   sources:
-    - deb http://archive.ubuntu.com/ubuntu/ mantic main universe
-    - deb http://archive.ubuntu.com/ubuntu/ mantic-updates main universe
-    - deb http://archive.ubuntu.com/ubuntu/ mantic-security main universe
+    - deb http://archive.ubuntu.com/ubuntu/ resolute main universe
+    - deb http://archive.ubuntu.com/ubuntu/ resolute-updates main universe
+    - deb http://archive.ubuntu.com/ubuntu/ resolute-security main universe
   packages:
     - python3-venv
     - python3-gi
+    - gir1.2-gtk-3.0
+    - policykit-1
   exclude:
 
 script:
-  # Get master branch
   - wget -c https://codeload.github.com/d4nj1/TLPUI/zip/refs/heads/master && unzip master && rm master
-  # Add appdata
   - mkdir -p usr/share/metainfo/
   - cp TLPUI-master/AppImage/com.github.d4nj1.tlpui.appdata.xml usr/share/metainfo/
-  # Add tlpui icon
   - cp TLPUI-master/tlpui/icons/themeable/hicolor/scalable/apps/tlpui.svg com.github.d4nj1.tlpui.svg
   - mkdir -p ./usr/share/icons/hicolor/scalable/apps/
   - cp com.github.d4nj1.tlpui.svg ./usr/share/icons/hicolor/scalable/apps/com.github.d4nj1.tlpui.svg
-  # Add .desktop file and change icon name
   - cp TLPUI-master/tlpui.desktop com.github.d4nj1.tlpui.desktop
   - desktop-file-edit --set-icon=com.github.d4nj1.tlpui com.github.d4nj1.tlpui.desktop
   - mkdir -p usr/share/applications
   - cp com.github.d4nj1.tlpui.desktop usr/share/applications/com.github.d4nj1.tlpui.desktop
-  # Move Python scripts to proper location
-  - mv TLPUI-master/tlpui .
-  # Add tlpui starter script with execute permission
-  - cat > usr/bin/tlpui <<\EOF
-  # Remove PYTHONPATH and PYTHONHOME to avoid Python encoding error bug
-  - unset PYTHONPATH
-  - unset PYTHONHOME
-  - cd ../ && python3 -m tlpui
-  - EOF
+  - mkdir -p usr/share/tlpui
+  - mv TLPUI-master/tlpui usr/share/tlpui/tlpui
+  - printf '%s\n' '#!/bin/bash' 'unset PYTHONPATH' 'unset PYTHONHOME' 'cd "$APPDIR/usr/share/tlpui"' 'exec python3 -m tlpui "$@"' > usr/bin/tlpui
   - chmod +x usr/bin/tlpui
-  # Clean unused data
   - rm -rf TLPUI-master
-  # Fix undefined symbol: g_string_free_and_steal
   - rm -rf usr/share/glib-2.0/schemas/
