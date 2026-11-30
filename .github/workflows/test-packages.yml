@@ -147,11 +147,12 @@ jobs:
         env:
           RPM_VERSION: ${{ needs.meta.outputs.rpm_version }}
           RPM_RELEASE: ${{ needs.meta.outputs.rpm_release }}
+          PYVER: ${{ needs.meta.outputs.pyver }}
         run: |
           set -euo pipefail
+          BUILD_DATE="$(date -u '+%a %b %d %Y')"
           cat > tlpui.spec <<EOF
           %global debug_package %{nil}
-          %global python3_sitelib %(python3 -c "import sysconfig; print(sysconfig.get_path('purelib'))")
           Name:           tlp-ui
           Version:        ${RPM_VERSION}
           Release:        ${RPM_RELEASE}%{?dist}
@@ -181,6 +182,8 @@ jobs:
           %{_datadir}/applications/tlpui.desktop
           %{_datadir}/icons/hicolor/scalable/apps/tlpui.svg
           %changelog
+          * ${BUILD_DATE} TLPUI contributors <noreply@github.com> - ${RPM_VERSION}-${RPM_RELEASE}
+          - Test build of TLPUI ${PYVER}
           EOF
       - name: rpmbuild
         env:
@@ -211,13 +214,16 @@ jobs:
     container: debian:${{ matrix.debian }}
     steps:
       - name: Install build tools
+        shell: bash
         run: |
+          set -euo pipefail
           apt-get update
           apt-get install -y --no-install-recommends python3 python3-pip dpkg-dev
       - uses: actions/download-artifact@v4
         with:
           name: tlpui-dist
       - name: Build .deb
+        shell: bash
         env:
           DEB_VERSION: ${{ needs.meta.outputs.deb_version }}
           REL: ${{ matrix.debian }}
@@ -225,12 +231,32 @@ jobs:
           set -euo pipefail
           PKG="${PWD}/debroot"
           VER="${DEB_VERSION}~deb${REL}"
+
           python3 -m pip install --root "$PKG" --prefix /usr --no-deps \
             --no-warn-script-location --break-system-packages dist/tlp_ui-*.whl
-          mkdir -p "$PKG/usr/lib/python3"
-          mv "$PKG"/usr/lib/python3.*/site-packages "$PKG/usr/lib/python3/dist-packages"
+
+          # Debian uses dist-packages; RPM uses site-packages. Probe for
+          # whichever pip created, then normalise to the Debian layout.
+          SITE_SRC="$(find "$PKG/usr" -maxdepth 5 -type d \
+                        \( -name site-packages -o -name dist-packages \) \
+                      | head -n1)"
+          if [ -z "$SITE_SRC" ]; then
+            echo "::error::pip install did not create site-packages or dist-packages"
+            find "$PKG" -maxdepth 6 -type d
+            exit 1
+          fi
+          echo "pip install target: $SITE_SRC"
+
+          TARGET="$PKG/usr/lib/python3/dist-packages"
+          mkdir -p "$TARGET"
+          if [ "$SITE_SRC" != "$TARGET" ]; then
+            cp -a "$SITE_SRC"/. "$TARGET"/
+            rm -rf "$(dirname "$SITE_SRC")"
+          fi
+
           install -Dm644 packaging/tlpui.desktop "$PKG/usr/share/applications/tlpui.desktop"
           install -Dm644 packaging/tlpui.svg "$PKG/usr/share/icons/hicolor/scalable/apps/tlpui.svg"
+
           mkdir -p "$PKG/DEBIAN"
           cat > "$PKG/DEBIAN/control" <<EOF
           Package: tlpui
@@ -432,6 +458,18 @@ jobs:
 
           echo "--- patched recipe ---"
           cat "$RECIPE"
+
+      - name: Install host prerequisites (pkg2appimage check_dependencies)
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            imagemagick \
+            desktop-file-utils \
+            file \
+            binutils \
+            dpkg \
+            wget
 
       - name: Fetch pkg2appimage
         run: |
