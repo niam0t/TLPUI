@@ -139,7 +139,7 @@ jobs:
     container: fedora:${{ matrix.fedora }}
     steps:
       - name: Install build tools
-        run: dnf install -y python3-pip rpm-build
+        run: dnf install -y python3-pip rpm-build python-srpm-macros
       - uses: actions/download-artifact@v4
         with:
           name: tlpui-dist
@@ -451,10 +451,13 @@ jobs:
           sed -i "s|rm master|rm ${SHA}|g" "$RECIPE"
           sed -i "s|TLPUI-master|TLPUI-${SHA}|g" "$RECIPE"
 
-          # 3) stamp version into the installed module after the recipe's
-          #    `mv TLPUI-<sha>/tlpui .` step has placed ./tlpui/ in the AppDir
+          # 3) stamp version — find the module regardless of where the
+          #    recipe placed it (currently usr/share/tlpui/tlpui)
           [ -n "$(tail -c1 "$RECIPE")" ] && echo "" >> "$RECIPE"
-          printf '  - sed -i "s/__version__ = .*/__version__ = \\"%s\\"/" tlpui/__init__.py\n' "$PYVER" >> "$RECIPE"
+          cat >> "$RECIPE" <<EOF
+            - INIT_PY="\$(find . -type f -path '*/tlpui/__init__.py' | head -n1)"
+            - [ -n "\$INIT_PY" ] && sed -i "s/__version__ = .*/__version__ = \\"${PYVER}\\"/" "\$INIT_PY" || true
+          EOF
 
           echo "--- patched recipe ---"
           cat "$RECIPE"
